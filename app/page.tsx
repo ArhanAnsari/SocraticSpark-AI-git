@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
   ArrowUp,
   BookOpen,
@@ -14,10 +14,17 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { InlineMath } from "react-katex";
-import type { ReactNode } from "react";
+import katex from "katex";
 import ImpactDashboard from "@/components/ImpactDashboard";
 import { ensureAnonymousUser, isFirebaseConfigured, saveStudySession } from "@/lib/firebase";
+
+function InlineMath({ math }: { math: string }) {
+  const html = katex.renderToString(math, {
+    throwOnError: false,
+    displayMode: false,
+  });
+  return <span dangerouslySetInnerHTML={{ __html: html }} />;
+}
 
 type Subject = "Physics" | "Chemistry" | "Math";
 type Language = "English" | "Hinglish" | "Hindi" | "Marathi";

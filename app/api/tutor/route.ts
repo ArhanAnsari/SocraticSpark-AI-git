@@ -1,8 +1,6 @@
 import { GoogleGenAI, Type, type Content } from "@google/genai";
 import { NextResponse } from "next/server";
 
-export const runtime = "nodejs";
-
 type Subject = "Physics" | "Chemistry" | "Math";
 type Language = "English" | "Hinglish" | "Hindi" | "Marathi";
 type HistoryMessage = { role: "user" | "assistant"; content: string };

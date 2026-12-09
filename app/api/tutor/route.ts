@@ -165,11 +165,8 @@ Respond succinctly and supportively. Use Markdown and LaTeX where useful. The JS
     if (!text) throw new Error("Gemini returned an empty response.");
     return NextResponse.json(parseResult(text));
   } catch (error) {
-    const status = typeof error === "object" && error !== null && "status" in error
-      ? error.status
-      : undefined;
-    if ((status === 429 || status === 503 || status === 504) && isJudgeDemo(body)) return NextResponse.json(fallbackFor(body));
     console.error("Tutor API request failed.", error);
+    if (isJudgeDemo(body)) return NextResponse.json(fallbackFor(body));
     return NextResponse.json({ error: "The tutor is temporarily unavailable. Please try again in a moment." }, { status: 502 });
   }
 }

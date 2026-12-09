@@ -15,8 +15,14 @@ import {
   X,
 } from "lucide-react";
 import katex from "katex";
+import NextImage from "next/image";
 import ImpactDashboard from "@/components/ImpactDashboard";
-import { ensureAnonymousUser, isFirebaseConfigured, saveStudySession } from "@/lib/firebase";
+import { getDemoFallback } from "@/lib/demo-fallback";
+import {
+  saveStudySession,
+  subscribeUserStats,
+  type UserStats,
+} from "@/lib/firebase";
 
 function InlineMath({ math }: { math: string }) {
   const html = katex.renderToString(math, {
@@ -28,9 +34,10 @@ function InlineMath({ math }: { math: string }) {
 
 type Subject = "Physics" | "Chemistry" | "Math";
 type Language = "English" | "Hinglish" | "Hindi" | "Marathi";
-type ChatMessage = { role: "user" | "assistant"; content: string; practiceQuestion?: string; practiceOptions?: string[] };
+type ChatMessage = { role: "user" | "assistant"; content: string; language?: Language; practiceQuestion?: string; practiceOptions?: string[] };
 type TutorResponse = { reply: string; masteryComplete: boolean; practiceQuestion?: string; practiceOptions?: string[] };
 type SliderStyle = CSSProperties & { "--range-progress": string };
+type ImageAttachment = { imageBase64: string; mimeType: string; fileName: string; fileSize: number };
 
 const demos: Array<{ subject: Subject; label: string; prompt: string; attempt: string }> = [
   {
@@ -59,6 +66,12 @@ function initials(subject: Subject) {
   return subject === "Physics" ? "P" : subject === "Chemistry" ? "C" : "M";
 }
 
+function formatFileSize(bytes: number) {
+  return bytes >= 1024 * 1024
+    ? `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+    : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
 function renderRichLine(line: string): ReactNode {
   return line.split(/(\*\*.*?\*\*|\$[^$]+\$)/g).map((token, index) => {
     if (token.startsWith("$") && token.endsWith("$")) return <InlineMath key={index} math={token.slice(1, -1)} />;
@@ -67,7 +80,13 @@ function renderRichLine(line: string): ReactNode {
   });
 }
 
-async function compressImage(file: File): Promise<{ imageBase64: string; mimeType: string }> {
+async function compressImage(file: File): Promise<ImageAttachment> {
+  if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+    throw new Error("Choose a JPEG, PNG, or WebP image.");
+  }
+  if (file.size > 4.5 * 1024 * 1024) {
+    throw new Error("Images must be smaller than 4.5 MB.");
+  }
   const image = new Image();
   const source = URL.createObjectURL(file);
   try {
@@ -84,7 +103,12 @@ async function compressImage(file: File): Promise<{ imageBase64: string; mimeTyp
     if (!context) throw new Error("Image compression is not available in this browser.");
     context.drawImage(image, 0, 0, canvas.width, canvas.height);
     const dataUrl = canvas.toDataURL("image/jpeg", 0.75);
-    return { imageBase64: dataUrl.split(",")[1], mimeType: "image/jpeg" };
+    return {
+      imageBase64: dataUrl.split(",")[1],
+      mimeType: "image/jpeg",
+      fileName: file.name,
+      fileSize: file.size,
+    };
   } finally {
     URL.revokeObjectURL(source);
   }
@@ -99,32 +123,47 @@ export default function Home() {
   const [before, setBefore] = useState(3);
   const [after, setAfter] = useState(4);
   const [showAfter, setShowAfter] = useState(false);
-  const [image, setImage] = useState<{ imageBase64: string; mimeType: string } | null>(null);
+  const [image, setImage] = useState<ImageAttachment | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [dark, setDark] = useState(false);
-  const [streak] = useState(4);
-  const [xp, setXp] = useState(0);
+  const [stats, setStats] = useState<UserStats>({ streak: 0, xp: 0, solvedCount: 0, lastActivityDate: null });
+  const [syncNotice, setSyncNotice] = useState("");
   const [savingProgress, setSavingProgress] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const threadEnd = useRef<HTMLDivElement>(null);
+  const busyRef = useRef(false);
 
+  useEffect(() => subscribeUserStats(
+    setStats,
+    (caught) => setError(`Learning stats unavailable: ${caught.message}`),
+    setSyncNotice,
+  ), []);
   useEffect(() => {
     threadEnd.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages, busy]);
 
-  async function askTutor(text: string, selectedImage = image, selectedSubject = subject) {
-    if (busy || (!text.trim() && !selectedImage)) return;
+  async function askTutor(
+    text: string,
+    selectedImage = image,
+    selectedSubject = subject,
+    options: { resetHistory?: boolean; offlineFallback?: TutorResponse } = {},
+  ) {
+    if (busyRef.current || (!text.trim() && !selectedImage)) return;
+    busyRef.current = true;
     setBusy(true);
     setError("");
+    const responseLanguage = language;
+    const history = options.resetHistory ? [] : messages;
     const userMessage = text.trim() || "Can you help me understand this problem?";
-    const nextMessages: ChatMessage[] = [...messages, { role: "user", content: userMessage }];
+    const nextMessages: ChatMessage[] = [...history, { role: "user", content: userMessage }];
     setMessages(nextMessages);
     setMessage("");
     setImage(null);
     try {
       const response = await fetch("/api/tutor", {
         method: "POST",
+        signal: AbortSignal.timeout(20_000),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           message: userMessage,
@@ -132,8 +171,8 @@ export default function Home() {
           mimeType: selectedImage?.mimeType,
           subject: selectedSubject,
           examMode,
-          language,
-          chatHistory: messages.slice(-10).map((item) => ({
+          language: responseLanguage,
+          chatHistory: history.slice(-10).map((item) => ({
             ...item,
             content: item.practiceQuestion && item.practiceOptions
               ? `${item.content}\nPractice question: ${item.practiceQuestion}\nOptions: ${item.practiceOptions.join("; ")}`
@@ -149,17 +188,27 @@ export default function Home() {
       setMessages([...nextMessages, {
         role: "assistant",
         content: result.reply,
+        language: responseLanguage,
         ...(result.practiceQuestion ? { practiceQuestion: result.practiceQuestion } : {}),
         ...(result.practiceOptions ? { practiceOptions: result.practiceOptions } : {}),
       }]);
       if (result.masteryComplete) {
-        setXp((current) => current + 50);
         setShowAfter(true);
       }
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Something went wrong. Please try again.");
-      setMessages(messages);
+      if (options.offlineFallback) {
+        setMessages([...nextMessages, {
+          role: "assistant",
+          content: options.offlineFallback.reply,
+          language: responseLanguage,
+        }]);
+        setError("Connection unavailable. Showing the offline demo explanation.");
+      } else {
+        setError(caught instanceof Error ? caught.message : "Something went wrong. Please try again.");
+        setMessages(history);
+      }
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
@@ -170,7 +219,13 @@ export default function Home() {
     setMessages([]);
     setBefore(3);
     setShowAfter(false);
-    void askTutor(`${demo.prompt}\n\n${demo.attempt}`, null, demo.subject);
+    void askTutor(`${demo.prompt}\n\n${demo.attempt}`, null, demo.subject, {
+      resetHistory: true,
+      offlineFallback: {
+        reply: getDemoFallback(language, demo.subject),
+        masteryComplete: false,
+      },
+    });
   }
 
   async function handleUpload(file: File | undefined) {
@@ -183,22 +238,21 @@ export default function Home() {
     }
   }
 
+  const latestAssistantIndex = messages.findLastIndex((item) => item.role === "assistant");
+
   async function finishSession() {
-    if (!isFirebaseConfigured()) {
-      setShowAfter(false);
-      return;
-    }
     setSavingProgress(true);
     try {
-      const user = await ensureAnonymousUser();
-      await saveStudySession(user.uid, {
+      const nextStats = await saveStudySession({
         subject,
         prompt: messages.findLast((item) => item.role === "user")?.content ?? "Tutor session",
         beforeConfidence: before,
         afterConfidence: after,
         conceptGap: messages.findLast((item) => item.role === "assistant")?.content.slice(0, 350) ?? "",
       });
+      setStats(nextStats);
       setShowAfter(false);
+      setError("");
     } catch (caught) {
       setError(caught instanceof Error ? `Session couldn't be saved: ${caught.message}` : "Session couldn't be saved.");
     } finally {
@@ -215,12 +269,13 @@ export default function Home() {
             <span>Socratic<span className="brand-accent">Spark</span><sup> AI</sup></span>
           </a>
           <div className="header-actions">
-            <span className="streak-pill"><Flame size={15} fill="currentColor" /> {streak} day streak</span>
+            <span className="streak-pill"><Flame size={15} fill="currentColor" /> {stats.streak} day streak</span>
             <button className="icon-button theme-toggle" onClick={() => setDark(!dark)} aria-label="Toggle color theme">
               {dark ? <Sun size={18} /> : <Moon size={18} />}
             </button>
           </div>
         </header>
+        {syncNotice && <p className="sync-notice" role="status">{syncNotice}</p>}
 
         <section className="welcome">
           <div className="eyebrow"><span className="live-dot" /> YOUR PERSONAL CONCEPT COACH</div>
@@ -276,7 +331,7 @@ export default function Home() {
         <section className="conversation">
           <div className="conversation-heading">
             <span>YOUR THINKING SPACE</span>
-            {xp > 0 && <span className="xp-chip">✨ {xp} XP</span>}
+            {stats.xp > 0 && <span className="xp-chip">✨ {stats.xp} XP · {stats.solvedCount} solved</span>}
           </div>
           {messages.length === 0 ? (
             <div className="empty-chat">
@@ -303,6 +358,15 @@ export default function Home() {
                         ))}
                       </div>
                     )}
+                    {item.role === "assistant" && index === latestAssistantIndex && item.language && item.language !== language && (
+                      <button
+                        className="re-explain-button"
+                        disabled={busy}
+                        onClick={() => void askTutor(`Please re-explain your last answer in ${language}.`, null)}
+                      >
+                        Re-explain in {language}
+                      </button>
+                    )}
                   </div>
                 </article>
               ))}
@@ -328,7 +392,12 @@ export default function Home() {
           </div>
         )}
 
-        <ImpactDashboard streak={streak} confidenceJump={after - before} />
+        <ImpactDashboard
+          streak={stats.streak}
+          confidenceJump={after - before}
+          xp={stats.xp}
+          solvedCount={stats.solvedCount}
+        />
 
         <footer className="footer-note"><Sparkles size={12} /> Built for curious minds, one concept at a time.</footer>
       </div>
@@ -336,12 +405,29 @@ export default function Home() {
       <div className="composer-wrap">
         {image && (
           <div className="image-preview">
-            <img src={`data:${image.mimeType};base64,${image.imageBase64}`} alt="Selected problem" />
+            <NextImage
+              src={`data:${image.mimeType};base64,${image.imageBase64}`}
+              alt="Selected problem"
+              width={54}
+              height={54}
+              unoptimized
+            />
             <button onClick={() => setImage(null)} aria-label="Remove image"><X size={15} /></button>
+            <span>{image.fileName} · JPEG · {formatFileSize(image.fileSize)}</span>
           </div>
         )}
         <form className="composer" onSubmit={(event) => { event.preventDefault(); void askTutor(message); }}>
-          <input ref={fileInput} className="visually-hidden" type="file" accept="image/*" capture="environment" onChange={(event) => void handleUpload(event.target.files?.[0])} />
+          <input
+            ref={fileInput}
+            className="visually-hidden"
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            capture="environment"
+            onChange={(event) => {
+              void handleUpload(event.currentTarget.files?.[0]);
+              event.currentTarget.value = "";
+            }}
+          />
           <button type="button" className="camera-button" onClick={() => fileInput.current?.click()} aria-label="Take or upload a problem photo"><Camera size={19} /><Upload size={10} className="upload-mark" /></button>
           <input className="composer-input" value={message} onChange={(event) => setMessage(event.target.value)} placeholder="Ask your doubt, or show your work..." aria-label="Your question" />
           <button className="send-button" type="submit" disabled={busy || (!message.trim() && !image)} aria-label="Send question"><ArrowUp size={19} /></button>

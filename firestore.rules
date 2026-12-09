@@ -5,6 +5,32 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    match /users/{userId} {
+      allow read, create, update: if signedIn()
+        && request.auth.uid == userId
+        && request.resource.data.uid == userId;
+      allow delete: if signedIn() && request.auth.uid == userId;
+    }
+
+    match /sessions/{sessionId} {
+      allow create: if signedIn()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly([
+          'uid', 'subject', 'beforeConfidence', 'afterConfidence', 'createdAt'
+        ])
+        && request.resource.data.subject in ['Physics', 'Chemistry', 'Math']
+        && request.resource.data.beforeConfidence is int
+        && request.resource.data.beforeConfidence >= 1
+        && request.resource.data.beforeConfidence <= 5
+        && request.resource.data.afterConfidence is int
+        && request.resource.data.afterConfidence >= 1
+        && request.resource.data.afterConfidence <= 5
+        && request.resource.data.createdAt == request.time;
+      allow read: if signedIn();
+      allow update, delete: if signedIn()
+        && resource.data.uid == request.auth.uid;
+    }
+
     match /solvedSessions/{sessionId} {
       allow create: if signedIn()
         && request.resource.data.uid == request.auth.uid;
